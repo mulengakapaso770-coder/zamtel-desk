@@ -1,0 +1,107 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function isOwner(uid) { return signedIn() && request.auth.uid == uid; }
+    function myRole() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role;
+    }
+    function isStaff() { return signedIn() && (myRole() == 'agent' || myRole() == 'admin'); }
+    function isAdmin() { return signedIn() && myRole() == 'admin'; }
+
+    // Users: self-registration is always as a subscriber. Only admins change roles.
+    match /users/{uid} {
+      allow read: if isOwner(uid) || isStaff();
+      allow create: if isOwner(uid) && request.resource.data.role == 'subscriber';
+      allow update: if isAdmin() || (
+        isOwner(uid) &&
+        request.resource.data.role == resource.data.role &&
+        request.resource.data.diff(resource.data).affectedKeys()
+          .hasOnly(['fullName', 'phoneNumber', 'fcmToken', 'onDuty', 'location', 'locationUpdatedAt'])
+      );
+      allow delete: if false;
+    }
+
+    // Tickets: subscribers see only their own; staff see and update all. No deletes.
+    match /tickets/{ticketId} {
+      // createdByUid: owner field of tickets logged with the original app.
+      allow read: if isStaff() || (signedIn() && (
+        resource.data.get('userID', null) == request.auth.uid ||
+        resource.data.get('createdByUid', null) == request.auth.uid));
+      allow create: if signedIn()
+        && request.resource.data.userID == request.auth.uid
+        && request.resource.data.status == 'RECEIVED'
+        && request.resource.data.agentID == null
+        && request.resource.data.get('agentEmail', null) == null
+        && !request.resource.data.keys().hasAny(['resolutionNote', 'resolvedAt']);
+      allow update: if isStaff();
+      allow delete: if false;
+    }
+
+    // Immutable audit trail (NFR-05).
+    match /audit_log/{logId} {
+      allow read: if isStaff() || (signedIn()
+        && resource.data.ownerID == request.auth.uid
+        && resource.data.customerVisible == true);
+      allow create: if isStaff() || (signedIn()
+        && request.resource.data.actionType == 'CREATED'
+        && request.resource.data.ownerID == request.auth.uid);
+      allow update, delete: if false;
+    }
+
+    // Notifications are written by the app alongside each action and
+    // delivered as push by the onNotificationCreated Cloud Function.
+    // A notification targets one user (userID) or a role (audience).
+    // userUid: recipient field of notifications from the original app.
+    function ownsNotification() {
+      return signedIn() && (
+        resource.data.get('userID', null) == request.auth.uid ||
+        resource.data.get('userUid', null) == request.auth.uid);
+    }
+    function inAudience() {
+      return (resource.data.get('audience', null) == 'staff' && isStaff())
+          || (resource.data.get('audience', null) == 'admin' && isAdmin());
+    }
+    match /notifications/{id} {
+      allow read: if ownsNotification() || inAudience();
+      allow create: if signedIn()
+        && request.resource.data.senderID == request.auth.uid
+        && request.resource.data.read == false
+        && request.resource.data.readBy.size() == 0
+        && request.resource.data.title is string && request.resource.data.title.size() <= 120
+        && request.resource.data.message is string && request.resource.data.message.size() <= 600
+        && (
+          // Staff may notify anyone (customers, agents, other staff).
+          isStaff()
+          // Anyone may notify themselves (e.g. "complaint received").
+          || request.resource.data.get('userID', null) == request.auth.uid
+          // Anyone may alert staff/admins (new complaint, agent request).
+          || (request.resource.data.get('userID', null) == null
+              && request.resource.data.audience in ['staff', 'admin'])
+        );
+      // Personal: only flip `read`. Broadcast: only add yourself to readBy.
+      allow update: if (ownsNotification()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']))
+        || (inAudience()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readBy'])
+          && request.resource.data.readBy.toSet()
+               .difference(resource.data.get('readBy', []).toSet()) == [request.auth.uid].toSet());
+      allow delete: if false;
+    }
+
+    match /sessions/{uid} {
+      allow read, write: if isOwner(uid);
+    }
+
+    match /organisations/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+
+    match /categories/{id} {
+      allow read: if signedIn();
+      allow write: if isAdmin();
+    }
+  }
+}
